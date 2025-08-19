@@ -13,6 +13,15 @@
 (define-constant ERR_ALREADY_CLAIMED (err u111))
 (define-constant ERR_POOL_INACTIVE (err u112))
 (define-constant ERR_INVALID_PERIOD (err u113))
+(define-constant ERR_LOAN_NOT_FOUND (err u114))
+(define-constant ERR_LOAN_EXPIRED (err u115))
+(define-constant ERR_INSUFFICIENT_COLLATERAL (err u116))
+(define-constant ERR_LOAN_ACTIVE (err u117))
+(define-constant ERR_NOT_BORROWER (err u118))
+(define-constant ERR_NOT_LENDER (err u119))
+(define-constant ERR_LOAN_DEFAULTED (err u120))
+(define-constant ERR_ALREADY_FUNDED (err u121))
+(define-constant ERR_INSUFFICIENT_LENDING_BALANCE (err u122))
 
 (define-data-var total-shares uint u0)
 (define-data-var total-members uint u0)
@@ -20,6 +29,8 @@
 (define-data-var dividend-pool uint u0)
 (define-data-var next-proposal-id uint u1)
 (define-data-var next-pool-id uint u1)
+(define-data-var next-loan-id uint u1)
+(define-data-var total-lending-pool uint u0)
 
 (define-map members
   { address: principal }
@@ -92,6 +103,46 @@
     transactions-count: uint,
     proposals-created: uint,
     votes-cast: uint
+  }
+)
+
+(define-map loan-requests
+  { loan-id: uint }
+  {
+    borrower: principal,
+    amount-requested: uint,
+    interest-rate: uint,
+    collateral-shares: uint,
+    duration-blocks: uint,
+    purpose: (string-ascii 200),
+    created-at: uint,
+    expires-at: uint,
+    status: (string-ascii 20),
+    lender: (optional principal),
+    amount-funded: uint,
+    repayment-due: uint,
+    total-repayment: uint
+  }
+)
+
+(define-map member-lending-balances
+  { member: principal }
+  {
+    available-balance: uint,
+    locked-in-loans: uint,
+    total-lent: uint,
+    interest-earned: uint
+  }
+)
+
+(define-map loan-repayments
+  { loan-id: uint, payment-number: uint }
+  {
+    amount: uint,
+    interest-portion: uint,
+    principal-portion: uint,
+    payment-date: uint,
+    remaining-balance: uint
   }
 )
 
@@ -415,6 +466,278 @@
   )
 )
 
+(define-public (deposit-to-lending-pool (amount uint))
+  (let
+    (
+      (member-data (unwrap! (map-get? members { address: tx-sender }) ERR_NOT_MEMBER))
+      (current-balance (map-get? member-lending-balances { member: tx-sender }))
+    )
+    (begin
+      (asserts! (get is-active member-data) ERR_NOT_MEMBER)
+      (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+      
+      (match current-balance
+        existing-balance
+        (map-set member-lending-balances
+          { member: tx-sender }
+          (merge existing-balance { 
+            available-balance: (+ (get available-balance existing-balance) amount)
+          })
+        )
+        (map-set member-lending-balances
+          { member: tx-sender }
+          {
+            available-balance: amount,
+            locked-in-loans: u0,
+            total-lent: u0,
+            interest-earned: u0
+          }
+        )
+      )
+      
+      (var-set total-lending-pool (+ (var-get total-lending-pool) amount))
+      
+      (ok amount)
+    )
+  )
+)
+
+(define-public (withdraw-from-lending-pool (amount uint))
+  (let
+    (
+      (member-data (unwrap! (map-get? members { address: tx-sender }) ERR_NOT_MEMBER))
+      (balance-data (unwrap! (map-get? member-lending-balances { member: tx-sender }) ERR_INSUFFICIENT_BALANCE))
+      (available-balance (get available-balance balance-data))
+    )
+    (begin
+      (asserts! (get is-active member-data) ERR_NOT_MEMBER)
+      (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+      (asserts! (>= available-balance amount) ERR_INSUFFICIENT_BALANCE)
+      
+      (map-set member-lending-balances
+        { member: tx-sender }
+        (merge balance-data { 
+          available-balance: (- available-balance amount)
+        })
+      )
+      
+      (var-set total-lending-pool (- (var-get total-lending-pool) amount))
+      
+      (ok amount)
+    )
+  )
+)
+
+(define-public (create-loan-request (amount uint) (interest-rate uint) (collateral-shares uint) (duration-blocks uint) (purpose (string-ascii 200)))
+  (let
+    (
+      (loan-id (var-get next-loan-id))
+      (member-data (unwrap! (map-get? members { address: tx-sender }) ERR_NOT_MEMBER))
+      (member-shares (get shares member-data))
+      (max-loan-amount (/ (* collateral-shares u8000) u10000))
+    )
+    (begin
+      (asserts! (get is-active member-data) ERR_NOT_MEMBER)
+      (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+      (asserts! (>= member-shares collateral-shares) ERR_INSUFFICIENT_COLLATERAL)
+      (asserts! (<= amount max-loan-amount) ERR_INSUFFICIENT_COLLATERAL)
+      (asserts! (<= interest-rate u2000) ERR_INVALID_AMOUNT)
+      (asserts! (> duration-blocks u0) ERR_INVALID_PERIOD)
+      (asserts! (<= duration-blocks u52560) ERR_INVALID_PERIOD)
+      
+      (map-set loan-requests
+        { loan-id: loan-id }
+        {
+          borrower: tx-sender,
+          amount-requested: amount,
+          interest-rate: interest-rate,
+          collateral-shares: collateral-shares,
+          duration-blocks: duration-blocks,
+          purpose: purpose,
+          created-at: stacks-block-height,
+          expires-at: (+ stacks-block-height u1440),
+          status: "PENDING",
+          lender: none,
+          amount-funded: u0,
+          repayment-due: u0,
+          total-repayment: u0
+        }
+      )
+      
+      (var-set next-loan-id (+ loan-id u1))
+      
+      (ok loan-id)
+    )
+  )
+)
+
+(define-public (fund-loan (loan-id uint))
+  (let
+    (
+      (loan-data (unwrap! (map-get? loan-requests { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+      (lender-data (unwrap! (map-get? members { address: tx-sender }) ERR_NOT_MEMBER))
+      (lender-balance (unwrap! (map-get? member-lending-balances { member: tx-sender }) ERR_INSUFFICIENT_LENDING_BALANCE))
+      (amount-requested (get amount-requested loan-data))
+      (available-balance (get available-balance lender-balance))
+      (interest-rate (get interest-rate loan-data))
+      (duration-blocks (get duration-blocks loan-data))
+      (total-repayment (+ amount-requested (/ (* amount-requested interest-rate) u10000)))
+      (current-block stacks-block-height)
+    )
+    (begin
+      (asserts! (get is-active lender-data) ERR_NOT_MEMBER)
+      (asserts! (is-eq (get status loan-data) "PENDING") ERR_ALREADY_FUNDED)
+      (asserts! (< current-block (get expires-at loan-data)) ERR_LOAN_EXPIRED)
+      (asserts! (>= available-balance amount-requested) ERR_INSUFFICIENT_LENDING_BALANCE)
+      (asserts! (not (is-eq tx-sender (get borrower loan-data))) ERR_NOT_LENDER)
+      
+      (map-set loan-requests
+        { loan-id: loan-id }
+        (merge loan-data {
+          status: "ACTIVE",
+          lender: (some tx-sender),
+          amount-funded: amount-requested,
+          repayment-due: (+ current-block duration-blocks),
+          total-repayment: total-repayment
+        })
+      )
+      
+      (map-set member-lending-balances
+        { member: tx-sender }
+        (merge lender-balance {
+          available-balance: (- available-balance amount-requested),
+          locked-in-loans: (+ (get locked-in-loans lender-balance) amount-requested),
+          total-lent: (+ (get total-lent lender-balance) amount-requested)
+        })
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+(define-public (repay-loan (loan-id uint) (amount uint))
+  (let
+    (
+      (loan-data (unwrap! (map-get? loan-requests { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+      (borrower-data (unwrap! (map-get? members { address: tx-sender }) ERR_NOT_MEMBER))
+      (lender (unwrap! (get lender loan-data) ERR_NOT_LENDER))
+      (lender-balance (unwrap! (map-get? member-lending-balances { member: lender }) ERR_NOT_LENDER))
+      (amount-funded (get amount-funded loan-data))
+      (total-repayment (get total-repayment loan-data))
+      (remaining-debt (- total-repayment amount-funded))
+      (interest-portion (if (> remaining-debt u0) (if (<= amount remaining-debt) amount remaining-debt) u0))
+      (principal-portion (- amount interest-portion))
+      (new-amount-funded (- amount-funded principal-portion))
+      (current-block stacks-block-height)
+    )
+    (begin
+      (asserts! (is-eq tx-sender (get borrower loan-data)) ERR_NOT_BORROWER)
+      (asserts! (is-eq (get status loan-data) "ACTIVE") ERR_LOAN_NOT_FOUND)
+      (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+      (asserts! (<= amount remaining-debt) ERR_INVALID_AMOUNT)
+      
+      (map-set member-lending-balances
+        { member: lender }
+        (merge lender-balance {
+          available-balance: (+ (get available-balance lender-balance) amount),
+          locked-in-loans: (- (get locked-in-loans lender-balance) principal-portion),
+          interest-earned: (+ (get interest-earned lender-balance) interest-portion)
+        })
+      )
+      
+      (if (is-eq new-amount-funded u0)
+        (map-set loan-requests
+          { loan-id: loan-id }
+          (merge loan-data {
+            status: "REPAID",
+            amount-funded: new-amount-funded
+          })
+        )
+        (map-set loan-requests
+          { loan-id: loan-id }
+          (merge loan-data {
+            amount-funded: new-amount-funded
+          })
+        )
+      )
+      
+      (ok {
+        principal-paid: principal-portion,
+        interest-paid: interest-portion,
+        remaining-balance: new-amount-funded
+      })
+    )
+  )
+)
+
+(define-public (liquidate-defaulted-loan (loan-id uint))
+  (let
+    (
+      (loan-data (unwrap! (map-get? loan-requests { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+      (borrower (get borrower loan-data))
+      (lender (unwrap! (get lender loan-data) ERR_NOT_LENDER))
+      (borrower-data (unwrap! (map-get? members { address: borrower }) ERR_NOT_MEMBER))
+      (lender-balance (unwrap! (map-get? member-lending-balances { member: lender }) ERR_NOT_LENDER))
+      (collateral-shares (get collateral-shares loan-data))
+      (amount-funded (get amount-funded loan-data))
+      (current-block stacks-block-height)
+      (repayment-due (get repayment-due loan-data))
+    )
+    (begin
+      (asserts! (is-eq (get status loan-data) "ACTIVE") ERR_LOAN_NOT_FOUND)
+      (asserts! (> current-block repayment-due) ERR_LOAN_ACTIVE)
+      (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+      
+      (map-set members
+        { address: borrower }
+        (merge borrower-data {
+          shares: (- (get shares borrower-data) collateral-shares)
+        })
+      )
+      
+      (map-set member-lending-balances
+        { member: lender }
+        (merge lender-balance {
+          locked-in-loans: (- (get locked-in-loans lender-balance) amount-funded)
+        })
+      )
+      
+      (map-set loan-requests
+        { loan-id: loan-id }
+        (merge loan-data {
+          status: "DEFAULTED"
+        })
+      )
+      
+      (var-set total-shares (- (var-get total-shares) collateral-shares))
+      
+      (ok collateral-shares)
+    )
+  )
+)
+
+(define-public (cancel-loan-request (loan-id uint))
+  (let
+    (
+      (loan-data (unwrap! (map-get? loan-requests { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+    )
+    (begin
+      (asserts! (is-eq tx-sender (get borrower loan-data)) ERR_NOT_BORROWER)
+      (asserts! (is-eq (get status loan-data) "PENDING") ERR_LOAN_ACTIVE)
+      
+      (map-set loan-requests
+        { loan-id: loan-id }
+        (merge loan-data {
+          status: "CANCELLED"
+        })
+      )
+      
+      (ok true)
+    )
+  )
+)
+
 (define-private (update-member-participation (member principal))
   (let
     (
@@ -658,3 +981,96 @@
     none
   )
 )
+
+(define-read-only (get-loan-request (loan-id uint))
+  (map-get? loan-requests { loan-id: loan-id })
+)
+
+(define-read-only (get-member-lending-balance (member principal))
+  (map-get? member-lending-balances { member: member })
+)
+
+(define-read-only (get-total-lending-pool)
+  (var-get total-lending-pool)
+)
+
+(define-read-only (calculate-loan-health (loan-id uint))
+  (match (map-get? loan-requests { loan-id: loan-id })
+    loan-data
+    (let
+      (
+        (current-block stacks-block-height)
+        (repayment-due (get repayment-due loan-data))
+        (amount-funded (get amount-funded loan-data))
+        (total-repayment (get total-repayment loan-data))
+        (collateral-shares (get collateral-shares loan-data))
+        (borrower (get borrower loan-data))
+        (borrower-data (map-get? members { address: borrower }))
+      )
+      (match borrower-data
+        member-info
+        (let
+          (
+            (current-shares (get shares member-info))
+            (collateral-ratio (if (> amount-funded u0) (/ (* collateral-shares u10000) amount-funded) u0))
+            (blocks-overdue (if (> current-block repayment-due) (- current-block repayment-due) u0))
+            (health-score (if (is-eq (get status loan-data) "ACTIVE")
+              (if (> current-block repayment-due) u0 
+                (if (>= collateral-ratio u8000) u100 
+                  (/ (* collateral-ratio u100) u8000)))
+              u0))
+          )
+          (some {
+            loan-id: loan-id,
+            health-score: health-score,
+            collateral-ratio: collateral-ratio,
+            blocks-overdue: blocks-overdue,
+            is-healthy: (>= health-score u50),
+            remaining-balance: amount-funded,
+            collateral-value: collateral-shares
+          })
+        )
+        none
+      )
+    )
+    none
+  )
+)
+
+(define-read-only (get-available-loans)
+  (let
+    (
+      (current-block stacks-block-height)
+    )
+    (ok "Available loans can be queried by checking loan-requests map with PENDING status")
+  )
+)
+
+(define-read-only (calculate-max-borrowable (member principal))
+  (match (map-get? members { address: member })
+    member-data
+    (let
+      (
+        (member-shares (get shares member-data))
+        (max-collateral-value (/ (* member-shares u8000) u10000))
+      )
+      (some {
+        member: member,
+        total-shares: member-shares,
+        max-borrowable-amount: max-collateral-value,
+        collateral-ratio: u8000
+      })
+    )
+    none
+  )
+)
+
+(define-read-only (get-lending-pool-stats)
+  (ok {
+    total-pool-size: (var-get total-lending-pool),
+    next-loan-id: (var-get next-loan-id)
+  })
+)
+
+
+
